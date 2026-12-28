@@ -3,14 +3,17 @@ use crossterm::{
     cursor::{Hide, Show},
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{
+        disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, SetTitle,
+    },
+    Command,
 };
 #[allow(clippy::wildcard_imports)]
 use ratatui::{prelude::*, widgets::*};
 use std::{
     cell::RefCell,
     cmp::{max, min},
-    io,
+    fmt, io,
     rc::Rc,
 };
 use style::palette::tailwind;
@@ -94,12 +97,14 @@ impl App {
         let backend = CrosstermBackend::new(stdout);
         let terminal = Rc::new(RefCell::new(Terminal::new(backend)?));
 
+        execute_command(&terminal, SaveTitle)?;
         setup_terminal(&terminal)?;
 
         // create app and run it
         let res = self.run(&terminal);
 
         restore_terminal(&terminal)?;
+        execute_command(&terminal, RestoreTitle)?;
 
         if let Err(err) = res {
             println!("{err:?}");
@@ -188,6 +193,9 @@ impl App {
                 let host: &ssh::Host = &self.hosts[selected];
 
                 restore_terminal(terminal).expect("Failed to restore terminal");
+
+                // Not every remote shell sets a title, so start from the host's name.
+                execute_command(terminal, SetTitle(&host.name))?;
 
                 if let Some(template) = &self.config.command_template_on_session_start {
                     host.spawn_command_template(template)?;
@@ -447,6 +455,47 @@ fn palette_by_name(name: &str) -> Result<tailwind::Palette> {
     Ok(palette)
 }
 
+/// Saves the terminal title on the terminal's title stack (xterm `XTWINOPS`).
+/// Terminals without a title stack ignore it.
+struct SaveTitle;
+
+impl Command for SaveTitle {
+    fn write_ansi(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        f.write_str("\x1b[22;0t")
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Restores the terminal title saved by [`SaveTitle`].
+struct RestoreTitle;
+
+impl Command for RestoreTitle {
+    fn write_ansi(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        f.write_str("\x1b[23;0t")
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn execute_command<B>(terminal: &Rc<RefCell<Terminal<B>>>, command: impl Command) -> Result<()>
+where
+    B: Backend + std::io::Write,
+    <B as Backend>::Error: Send + Sync + 'static,
+{
+    // `execute!` evaluates its writer twice, so borrow the terminal only once here.
+    let mut terminal = terminal.borrow_mut();
+    execute!(terminal.backend_mut(), command)?;
+
+    Ok(())
+}
+
 fn setup_terminal<B>(terminal: &Rc<RefCell<Terminal<B>>>) -> Result<()>
 where
     B: Backend + std::io::Write,
@@ -456,7 +505,13 @@ where
 
     // setup terminal
     enable_raw_mode()?;
-    execute!(terminal.backend_mut(), Hide, EnterAlternateScreen)?;
+    // The title is set again here because a finished SSH session leaves its own behind.
+    execute!(
+        terminal.backend_mut(),
+        Hide,
+        EnterAlternateScreen,
+        SetTitle(env!("CARGO_PKG_NAME"))
+    )?;
 
     Ok(())
 }
